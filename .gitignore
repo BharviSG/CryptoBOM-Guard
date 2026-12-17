@@ -1,0 +1,12 @@
+# Rust build files
+target/
+
+# Environment variables
+.env
+.env.local
+
+# IDE settings
+.vscode/
+
+# Log files
+*.log
