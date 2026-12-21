@@ -1,4 +1,8 @@
 use tree_sitter::{Node, Parser};
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
 
 fn detect_crypto_imports(node: Node, source: &str) {
     let crypto_libraries = [
@@ -107,41 +111,45 @@ fn main() {
     println!("========================================");
     println!("Module: Multi-Layer Crypto Scanner");
 
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() != 2 {
+        eprintln!("\nUsage: cargo run -- <python_file>");
+        process::exit(1);
+    }
+
+    let file_path = &args[1];
+    let path = Path::new(file_path);
+
+    if path.extension().and_then(|ext| ext.to_str()) != Some("py") {
+        eprintln!("[ERROR] Only Python (.py) files are supported.");
+        process::exit(1);
+    }
+
+    let source_code = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("[ERROR] Unable to read file: {}", error);
+            process::exit(1);
+        }
+    };
+
+    println!("\nScanning file: {}", file_path);
+
     let mut parser = Parser::new();
 
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .expect("Failed to load Python grammar");
 
-    let source_code = r#"
-import hashlib
-import hmac
-import os
-import ssl
-from cryptography.fernet import Fernet
-import json
-
-message = "Hello World"
-
-digest1 = hashlib.md5(message.encode())
-digest2 = hashlib.sha1(message.encode())
-digest3 = hashlib.sha224(message.encode())
-digest4 = hashlib.sha256(message.encode())
-digest5 = hashlib.sha384(message.encode())
-digest6 = hashlib.sha512(message.encode())
-"#;
-
     let tree = parser
-        .parse(source_code, None)
+        .parse(&source_code, None)
         .expect("Failed to parse source code");
-
-    println!("\nPython source code:");
-    println!("{}", source_code);
 
     println!("\nScanning cryptographic imports...");
     println!("----------------------------------------");
 
-    detect_crypto_imports(tree.root_node(), source_code);
+    detect_crypto_imports(tree.root_node(), &source_code);
 
     println!("----------------------------------------");
 
@@ -152,7 +160,7 @@ digest6 = hashlib.sha512(message.encode())
 
     detect_crypto_algorithms(
         tree.root_node(),
-        source_code,
+        &source_code,
         &mut algorithm_count,
     );
 
