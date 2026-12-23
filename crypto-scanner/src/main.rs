@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 use tree_sitter::{Node, Parser};
 
@@ -9,6 +9,22 @@ struct ScanSummary {
     high_risk: usize,
     medium_risk: usize,
     low_risk: usize,
+    files_scanned: usize,
+    failed_files: usize,
+    syntax_error_files: usize,
+}
+
+impl ScanSummary {
+    fn merge(&mut self, other: &ScanSummary) {
+        self.libraries += other.libraries;
+        self.algorithms += other.algorithms;
+        self.high_risk += other.high_risk;
+        self.medium_risk += other.medium_risk;
+        self.low_risk += other.low_risk;
+        self.files_scanned += other.files_scanned;
+        self.failed_files += other.failed_files;
+        self.syntax_error_files += other.syntax_error_files;
+    }
 }
 
 fn detect_crypto_imports(node: Node, source: &str, summary: &mut ScanSummary) {
@@ -98,11 +114,59 @@ fn detect_crypto_algorithms(node: Node, source: &str, summary: &mut ScanSummary)
     }
 }
 
-fn print_scan_summary(summary: &ScanSummary, has_syntax_errors: bool) {
+fn is_python_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("py"))
+        .unwrap_or(false)
+}
+
+fn collect_python_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let ignored_directories = [
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+    ];
+
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+
+        // Avoid following symbolic links.
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_dir() {
+            let directory_name = entry.file_name();
+
+            if ignored_directories
+                .iter()
+                .any(|name| directory_name.to_string_lossy() == *name)
+            {
+                continue;
+            }
+
+            collect_python_files(&path, files)?;
+        } else if file_type.is_file() && is_python_file(&path) {
+            files.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn print_scan_summary(summary: &ScanSummary, heading: &str) {
     println!("\n========================================");
-    println!("          SECURITY SCAN SUMMARY");
+    println!("{}", heading);
     println!("========================================");
 
+    println!("Files scanned: {}", summary.files_scanned);
+    println!("Failed files: {}", summary.failed_files);
     println!("Cryptographic imports: {}", summary.libraries);
     println!("Total algorithms detected: {}", summary.algorithms);
 
@@ -122,9 +186,9 @@ fn print_scan_summary(summary: &ScanSummary, has_syntax_errors: bool) {
     };
 
     println!("\nOverall detected risk: {}", overall_risk);
-    println!("Syntax errors: {}", has_syntax_errors);
+    println!("Files with syntax errors: {}", summary.syntax_error_files);
 
-    if has_syntax_errors {
+    if summary.syntax_error_files > 0 || summary.failed_files > 0 {
         println!("[WARNING] Scan results may be incomplete.");
     }
 
@@ -140,51 +204,36 @@ fn print_scan_summary(summary: &ScanSummary, has_syntax_errors: bool) {
     println!("========================================");
 }
 
-fn main() {
+fn scan_python_file(file_path: &Path, parser: &mut Parser) -> ScanSummary {
+    let mut summary = ScanSummary::default();
+
+    println!("\n========================================");
+    println!("Scanning file: {}", file_path.display());
     println!("========================================");
-    println!("       CryptoBOM-Guard v0.1.0");
-    println!("========================================");
-    println!("Module: Multi-Layer Crypto Scanner");
-
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() != 2 {
-        println!("\nUsage: cargo run -- <python_file>");
-        process::exit(1);
-    }
-
-    let file_path = &args[1];
-
-    if Path::new(file_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        != Some("py")
-    {
-        eprintln!("[ERROR] Only Python (.py) files are supported.");
-        process::exit(1);
-    }
 
     let source_code = match fs::read_to_string(file_path) {
         Ok(content) => content,
         Err(error) => {
             eprintln!("[ERROR] Unable to read file: {}", error);
-            process::exit(1);
+            summary.failed_files += 1;
+            return summary;
         }
     };
 
-    let mut parser = Parser::new();
+    let tree = match parser.parse(&source_code, None) {
+        Some(tree) => tree,
+        None => {
+            eprintln!("[ERROR] Failed to parse source code.");
+            summary.failed_files += 1;
+            return summary;
+        }
+    };
 
-    parser
-        .set_language(&tree_sitter_python::LANGUAGE.into())
-        .expect("Failed to load Python grammar");
+    summary.files_scanned += 1;
 
-    let tree = parser
-        .parse(&source_code, None)
-        .expect("Failed to parse source code");
-
-    let mut summary = ScanSummary::default();
-
-    println!("\nScanning file: {}", file_path);
+    if tree.root_node().has_error() {
+        summary.syntax_error_files += 1;
+    }
 
     println!("\nScanning cryptographic imports...");
     println!("----------------------------------------");
@@ -200,7 +249,80 @@ fn main() {
 
     println!("----------------------------------------");
 
-    print_scan_summary(&summary, tree.root_node().has_error());
+    print_scan_summary(&summary, "FILE SECURITY SUMMARY");
+
+    summary
+}
+
+fn main() {
+    println!("========================================");
+    println!("       CryptoBOM-Guard v0.1.0");
+    println!("========================================");
+    println!("Module: Multi-Layer Crypto Scanner");
+
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() != 2 {
+        println!("\nUsage: cargo run -- <python_file_or_directory>");
+        process::exit(1);
+    }
+
+    let input_path = Path::new(&args[1]);
+
+    if !input_path.exists() {
+        eprintln!("[ERROR] The specified path does not exist.");
+        process::exit(1);
+    }
+
+    let mut python_files: Vec<PathBuf> = Vec::new();
+
+    if input_path.is_file() {
+        if !is_python_file(input_path) {
+            eprintln!("[ERROR] Only Python (.py) files are supported.");
+            process::exit(1);
+        }
+
+        python_files.push(input_path.to_path_buf());
+    } else if input_path.is_dir() {
+        println!("\nDirectory scan mode");
+        println!("Target directory: {}", input_path.display());
+
+        if let Err(error) = collect_python_files(input_path, &mut python_files) {
+            eprintln!("[ERROR] Directory scanning failed: {}", error);
+            process::exit(1);
+        }
+    } else {
+        eprintln!("[ERROR] Unsupported input path.");
+        process::exit(1);
+    }
+
+    python_files.sort();
+
+    if python_files.is_empty() {
+        println!("[NOTICE] No Python files found.");
+        process::exit(0);
+    }
+
+    println!("\nPython files found: {}", python_files.len());
+
+    let mut parser = Parser::new();
+
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .expect("Failed to load Python grammar");
+
+    let mut project_summary = ScanSummary::default();
+
+    for file in &python_files {
+        let file_summary = scan_python_file(file, &mut parser);
+        project_summary.merge(&file_summary);
+    }
+
+    print_scan_summary(&project_summary, "PROJECT SECURITY SUMMARY");
 
     println!("\nCryptographic scanning completed.");
+
+    if project_summary.failed_files > 0 {
+        process::exit(1);
+    }
 }
