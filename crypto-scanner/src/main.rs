@@ -1,8 +1,9 @@
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 use tree_sitter::{Node, Parser};
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct ScanSummary {
     libraries: usize,
     algorithms: usize,
@@ -25,9 +26,66 @@ impl ScanSummary {
         self.failed_files += other.failed_files;
         self.syntax_error_files += other.syntax_error_files;
     }
+
+    fn overall_risk(&self) -> &'static str {
+        if self.high_risk > 0 {
+            "HIGH"
+        } else if self.medium_risk > 0 {
+            "MEDIUM"
+        } else if self.low_risk > 0 {
+            "LOW"
+        } else {
+            "UNKNOWN"
+        }
+    }
 }
 
-fn detect_crypto_imports(node: Node, source: &str, summary: &mut ScanSummary) {
+#[derive(Serialize)]
+struct CryptoImport {
+    library: String,
+    line: usize,
+}
+
+#[derive(Serialize)]
+struct CryptoAlgorithm {
+    algorithm: String,
+    function: String,
+    line: usize,
+    risk: String,
+    classification: String,
+}
+
+#[derive(Serialize)]
+struct FileReport {
+    file_path: String,
+    imports: Vec<CryptoImport>,
+    algorithms: Vec<CryptoAlgorithm>,
+    syntax_errors: bool,
+    error: Option<String>,
+    overall_risk: String,
+    summary: ScanSummary,
+}
+
+#[derive(Serialize)]
+struct ProjectReport {
+    project: String,
+    version: String,
+    schema_version: String,
+    module: String,
+    scan_target: String,
+    overall_risk: String,
+    scan_complete: bool,
+    summary: ScanSummary,
+    files: Vec<FileReport>,
+    disclaimer: String,
+}
+
+fn detect_crypto_imports(
+    node: Node,
+    source: &str,
+    summary: &mut ScanSummary,
+    findings: &mut Vec<CryptoImport>,
+) {
     let crypto_libraries = [
         "hashlib",
         "cryptography",
@@ -44,11 +102,14 @@ fn detect_crypto_imports(node: Node, source: &str, summary: &mut ScanSummary) {
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(|word| word == library)
                 {
-                    println!(
-                        "[DETECTED] {} | Line: {}",
-                        library,
-                        node.start_position().row + 1
-                    );
+                    let line = node.start_position().row + 1;
+
+                    println!("[DETECTED] {} | Line: {}", library, line);
+
+                    findings.push(CryptoImport {
+                        library: library.to_string(),
+                        line,
+                    });
 
                     summary.libraries += 1;
                 }
@@ -59,11 +120,16 @@ fn detect_crypto_imports(node: Node, source: &str, summary: &mut ScanSummary) {
     let mut cursor = node.walk();
 
     for child in node.children(&mut cursor) {
-        detect_crypto_imports(child, source, summary);
+        detect_crypto_imports(child, source, summary, findings);
     }
 }
 
-fn detect_crypto_algorithms(node: Node, source: &str, summary: &mut ScanSummary) {
+fn detect_crypto_algorithms(
+    node: Node,
+    source: &str,
+    summary: &mut ScanSummary,
+    findings: &mut Vec<CryptoAlgorithm>,
+) {
     if node.kind() == "call" {
         if let Some(function) = node.child_by_field_name("function") {
             if let Ok(function_name) = function.utf8_text(source.as_bytes()) {
@@ -86,13 +152,17 @@ fn detect_crypto_algorithms(node: Node, source: &str, summary: &mut ScanSummary)
                 };
 
                 if let Some((name, risk, classification)) = algorithm {
-                    println!(
-                        "[{}] {} | Line: {} | {}",
-                        risk,
-                        name,
-                        node.start_position().row + 1,
-                        classification
-                    );
+                    let line = node.start_position().row + 1;
+
+                    println!("[{}] {} | Line: {} | {}", risk, name, line, classification);
+
+                    findings.push(CryptoAlgorithm {
+                        algorithm: name.to_string(),
+                        function: function_name.to_string(),
+                        line,
+                        risk: risk.to_string(),
+                        classification: classification.to_string(),
+                    });
 
                     summary.algorithms += 1;
 
@@ -110,7 +180,7 @@ fn detect_crypto_algorithms(node: Node, source: &str, summary: &mut ScanSummary)
     let mut cursor = node.walk();
 
     for child in node.children(&mut cursor) {
-        detect_crypto_algorithms(child, source, summary);
+        detect_crypto_algorithms(child, source, summary, findings);
     }
 }
 
@@ -136,7 +206,6 @@ fn collect_python_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::
         let path = entry.path();
         let file_type = entry.file_type()?;
 
-        // Avoid following symbolic links.
         if file_type.is_symlink() {
             continue;
         }
@@ -175,17 +244,7 @@ fn print_scan_summary(summary: &ScanSummary, heading: &str) {
     println!("MEDIUM Risk : {}", summary.medium_risk);
     println!("LOW Risk    : {}", summary.low_risk);
 
-    let overall_risk = if summary.high_risk > 0 {
-        "HIGH"
-    } else if summary.medium_risk > 0 {
-        "MEDIUM"
-    } else if summary.low_risk > 0 {
-        "LOW"
-    } else {
-        "UNKNOWN - No supported algorithms detected"
-    };
-
-    println!("\nOverall detected risk: {}", overall_risk);
+    println!("\nOverall detected risk: {}", summary.overall_risk());
     println!("Files with syntax errors: {}", summary.syntax_error_files);
 
     if summary.syntax_error_files > 0 || summary.failed_files > 0 {
@@ -204,8 +263,16 @@ fn print_scan_summary(summary: &ScanSummary, heading: &str) {
     println!("========================================");
 }
 
-fn scan_python_file(file_path: &Path, parser: &mut Parser) -> ScanSummary {
-    let mut summary = ScanSummary::default();
+fn scan_python_file(file_path: &Path, parser: &mut Parser) -> FileReport {
+    let mut report = FileReport {
+        file_path: file_path.to_string_lossy().to_string(),
+        imports: Vec::new(),
+        algorithms: Vec::new(),
+        syntax_errors: false,
+        error: None,
+        overall_risk: "UNKNOWN".to_string(),
+        summary: ScanSummary::default(),
+    };
 
     println!("\n========================================");
     println!("Scanning file: {}", file_path.display());
@@ -215,8 +282,9 @@ fn scan_python_file(file_path: &Path, parser: &mut Parser) -> ScanSummary {
         Ok(content) => content,
         Err(error) => {
             eprintln!("[ERROR] Unable to read file: {}", error);
-            summary.failed_files += 1;
-            return summary;
+            report.summary.failed_files += 1;
+            report.error = Some(error.to_string());
+            return report;
         }
     };
 
@@ -224,34 +292,65 @@ fn scan_python_file(file_path: &Path, parser: &mut Parser) -> ScanSummary {
         Some(tree) => tree,
         None => {
             eprintln!("[ERROR] Failed to parse source code.");
-            summary.failed_files += 1;
-            return summary;
+            report.summary.failed_files += 1;
+            report.error = Some("Failed to parse source code".to_string());
+            return report;
         }
     };
 
-    summary.files_scanned += 1;
+    report.summary.files_scanned += 1;
 
-    if tree.root_node().has_error() {
-        summary.syntax_error_files += 1;
+    report.syntax_errors = tree.root_node().has_error();
+
+    if report.syntax_errors {
+        report.summary.syntax_error_files += 1;
     }
 
     println!("\nScanning cryptographic imports...");
     println!("----------------------------------------");
 
-    detect_crypto_imports(tree.root_node(), &source_code, &mut summary);
+    detect_crypto_imports(
+        tree.root_node(),
+        &source_code,
+        &mut report.summary,
+        &mut report.imports,
+    );
 
     println!("----------------------------------------");
 
     println!("\nScanning cryptographic algorithms...");
     println!("----------------------------------------");
 
-    detect_crypto_algorithms(tree.root_node(), &source_code, &mut summary);
+    detect_crypto_algorithms(
+        tree.root_node(),
+        &source_code,
+        &mut report.summary,
+        &mut report.algorithms,
+    );
 
     println!("----------------------------------------");
 
-    print_scan_summary(&summary, "FILE SECURITY SUMMARY");
+    report.overall_risk = report.summary.overall_risk().to_string();
 
-    summary
+    print_scan_summary(&report.summary, "FILE SECURITY SUMMARY");
+
+    report
+}
+
+fn generate_json_report(report: &ProjectReport) -> Result<(), String> {
+    let json_data = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
+
+    fs::write("crypto-report.json", json_data).map_err(|error| error.to_string())?;
+
+    println!("\n========================================");
+    println!("JSON REPORT GENERATED");
+    println!("========================================");
+    println!("Report file: crypto-report.json");
+    println!("Report format: JSON");
+    println!("Schema version: {}", report.schema_version);
+    println!("========================================");
+
+    Ok(())
 }
 
 fn main() {
@@ -300,7 +399,6 @@ fn main() {
 
     if python_files.is_empty() {
         println!("[NOTICE] No Python files found.");
-        process::exit(0);
     }
 
     println!("\nPython files found: {}", python_files.len());
@@ -312,17 +410,44 @@ fn main() {
         .expect("Failed to load Python grammar");
 
     let mut project_summary = ScanSummary::default();
+    let mut file_reports = Vec::new();
 
     for file in &python_files {
-        let file_summary = scan_python_file(file, &mut parser);
-        project_summary.merge(&file_summary);
+        let file_report = scan_python_file(file, &mut parser);
+
+        project_summary.merge(&file_report.summary);
+        file_reports.push(file_report);
     }
 
     print_scan_summary(&project_summary, "PROJECT SECURITY SUMMARY");
 
+    let has_failed_files = project_summary.failed_files > 0;
+
+    let scan_complete = !has_failed_files && project_summary.syntax_error_files == 0;
+
+    let project_report = ProjectReport {
+        project: "CryptoBOM-Guard".to_string(),
+        version: "0.1.0".to_string(),
+        schema_version: "1.0".to_string(),
+        module: "Multi-Layer Crypto Scanner".to_string(),
+        scan_target: input_path.to_string_lossy().to_string(),
+        overall_risk: project_summary.overall_risk().to_string(),
+        scan_complete,
+        summary: project_summary,
+        files: file_reports,
+        disclaimer: "Risk ratings are preliminary and context-dependent. \
+                     Only supported cryptographic patterns are detected."
+            .to_string(),
+    };
+
+    if let Err(error) = generate_json_report(&project_report) {
+        eprintln!("[ERROR] JSON report generation failed: {}", error);
+        process::exit(1);
+    }
+
     println!("\nCryptographic scanning completed.");
 
-    if project_summary.failed_files > 0 {
+    if has_failed_files {
         process::exit(1);
     }
 }
