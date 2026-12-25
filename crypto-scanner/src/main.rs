@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 use tree_sitter::{Node, Parser};
@@ -124,16 +125,67 @@ fn detect_crypto_imports(
     }
 }
 
+// Collect explicit hashlib imports using Python AST fields.
+fn collect_hashlib_bindings(node: Node, source: &str, bindings: &mut HashMap<String, String>) {
+    let from_hashlib = node.kind() == "import_from_statement"
+        && node
+            .child_by_field_name("module_name")
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            == Some("hashlib");
+    if node.kind() == "import_statement" || from_hashlib {
+        let mut cursor = node.walk();
+        for item in node.children_by_field_name("name", &mut cursor) {
+            let (original, local) = if item.kind() == "aliased_import" {
+                (
+                    item.child_by_field_name("name"),
+                    item.child_by_field_name("alias"),
+                )
+            } else {
+                (Some(item), Some(item))
+            };
+            if let (Some(original), Some(local)) = (original, local) {
+                if let (Ok(original), Ok(local)) = (
+                    original.utf8_text(source.as_bytes()),
+                    local.utf8_text(source.as_bytes()),
+                ) {
+                    if from_hashlib {
+                        bindings.insert(local.to_string(), format!("hashlib.{}", original));
+                    } else if original == "hashlib" {
+                        bindings.insert(local.to_string(), "hashlib".to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_hashlib_bindings(child, source, bindings);
+    }
+}
+
+fn resolve_hashlib_call(name: &str, bindings: &HashMap<String, String>) -> String {
+    if let Some((module, member)) = name.split_once('.') {
+        if let Some(original) = bindings.get(module) {
+            return format!("{}.{}", original, member);
+        }
+    } else if let Some(original) = bindings.get(name) {
+        return original.clone();
+    }
+    name.to_string()
+}
+
 fn detect_crypto_algorithms(
     node: Node,
     source: &str,
     summary: &mut ScanSummary,
     findings: &mut Vec<CryptoAlgorithm>,
+    bindings: &HashMap<String, String>,
 ) {
     if node.kind() == "call" {
         if let Some(function) = node.child_by_field_name("function") {
             if let Ok(function_name) = function.utf8_text(source.as_bytes()) {
-                let algorithm = match function_name {
+                let resolved = resolve_hashlib_call(function_name, bindings);
+                let algorithm = match resolved.as_str() {
                     "hashlib.md5" => Some(("MD5", "HIGH", "Insecure for cryptographic integrity")),
 
                     "hashlib.sha1" => {
@@ -180,7 +232,7 @@ fn detect_crypto_algorithms(
     let mut cursor = node.walk();
 
     for child in node.children(&mut cursor) {
-        detect_crypto_algorithms(child, source, summary, findings);
+        detect_crypto_algorithms(child, source, summary, findings, bindings);
     }
 }
 
@@ -321,11 +373,15 @@ fn scan_python_file(file_path: &Path, parser: &mut Parser) -> FileReport {
     println!("\nScanning cryptographic algorithms...");
     println!("----------------------------------------");
 
+    let mut bindings = HashMap::new();
+    collect_hashlib_bindings(tree.root_node(), &source_code, &mut bindings);
+
     detect_crypto_algorithms(
         tree.root_node(),
         &source_code,
         &mut report.summary,
         &mut report.algorithms,
+        &bindings,
     );
 
     println!("----------------------------------------");
