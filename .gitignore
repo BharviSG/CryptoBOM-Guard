@@ -10,3 +10,5 @@ target/
 
 # Log files
 *.log
+
+crypto-scanner/crypto-report.json
