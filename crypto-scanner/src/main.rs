@@ -125,17 +125,27 @@ fn detect_crypto_imports(
     }
 }
 
-// Collect explicit hashlib imports using Python AST fields.
-fn collect_hashlib_bindings(node: Node, source: &str, bindings: &mut HashMap<String, String>) {
-    let from_hashlib = node.kind() == "import_from_statement"
-        && node
-            .child_by_field_name("module_name")
+// Collect explicit imports from supported cryptographic packages.
+fn supported_module(name: &str) -> bool {
+    matches!(
+        name.split('.').next(),
+        Some("hashlib" | "hmac" | "Crypto" | "cryptography")
+    )
+}
+
+fn collect_crypto_bindings(node: Node, source: &str, bindings: &mut HashMap<String, String>) {
+    let module = if node.kind() == "import_from_statement" {
+        node.child_by_field_name("module_name")
             .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-            == Some("hashlib");
-    if node.kind() == "import_statement" || from_hashlib {
+            .filter(|name| supported_module(name))
+    } else {
+        None
+    };
+    if node.kind() == "import_statement" || module.is_some() {
         let mut cursor = node.walk();
         for item in node.children_by_field_name("name", &mut cursor) {
-            let (original, local) = if item.kind() == "aliased_import" {
+            let aliased = item.kind() == "aliased_import";
+            let (original, local) = if aliased {
                 (
                     item.child_by_field_name("name"),
                     item.child_by_field_name("alias"),
@@ -148,10 +158,14 @@ fn collect_hashlib_bindings(node: Node, source: &str, bindings: &mut HashMap<Str
                     original.utf8_text(source.as_bytes()),
                     local.utf8_text(source.as_bytes()),
                 ) {
-                    if from_hashlib {
-                        bindings.insert(local.to_string(), format!("hashlib.{}", original));
-                    } else if original == "hashlib" {
-                        bindings.insert(local.to_string(), "hashlib".to_string());
+                    if let Some(module) = module {
+                        bindings.insert(local.to_string(), format!("{}.{}", module, original));
+                    } else if supported_module(original) {
+                        if aliased {
+                            bindings.insert(local.to_string(), original.to_string());
+                        } else if let Some(root) = original.split('.').next() {
+                            bindings.insert(root.to_string(), root.to_string());
+                        }
                     }
                 }
             }
@@ -159,11 +173,11 @@ fn collect_hashlib_bindings(node: Node, source: &str, bindings: &mut HashMap<Str
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_hashlib_bindings(child, source, bindings);
+        collect_crypto_bindings(child, source, bindings);
     }
 }
 
-fn resolve_hashlib_call(name: &str, bindings: &HashMap<String, String>) -> String {
+fn resolve_crypto_call(name: &str, bindings: &HashMap<String, String>) -> String {
     if let Some((module, member)) = name.split_once('.') {
         if let Some(original) = bindings.get(module) {
             return format!("{}.{}", original, member);
@@ -184,7 +198,7 @@ fn detect_crypto_algorithms(
     if node.kind() == "call" {
         if let Some(function) = node.child_by_field_name("function") {
             if let Ok(function_name) = function.utf8_text(source.as_bytes()) {
-                let resolved = resolve_hashlib_call(function_name, bindings);
+                let resolved = resolve_crypto_call(function_name, bindings);
                 let algorithm = match resolved.as_str() {
                     "hashlib.md5" => Some(("MD5", "HIGH", "Insecure for cryptographic integrity")),
 
@@ -200,6 +214,39 @@ fn detect_crypto_algorithms(
 
                     "hashlib.sha512" => Some(("SHA-512", "LOW", "Acceptable for appropriate uses")),
 
+                    "Crypto.Cipher.AES.new"
+                    | "cryptography.hazmat.primitives.ciphers.algorithms.AES" => {
+                        Some(("AES", "LOW", "Review mode, key size and nonce handling"))
+                    }
+                    "Crypto.Cipher.DES.new" => {
+                        Some(("DES", "HIGH", "Obsolete encryption algorithm"))
+                    }
+                    "Crypto.Cipher.DES3.new"
+                    | "cryptography.hazmat.primitives.ciphers.algorithms.TripleDES"
+                    | "cryptography.hazmat.decrepit.ciphers.algorithms.TripleDES" => Some((
+                        "Triple DES",
+                        "HIGH",
+                        "Legacy encryption algorithm; migrate to modern alternatives",
+                    )),
+                    "Crypto.PublicKey.RSA.generate"
+                    | "cryptography.hazmat.primitives.asymmetric.rsa.generate_private_key" => {
+                        Some((
+                            "RSA",
+                            "MEDIUM",
+                            "Review key size and padding; context-dependent",
+                        ))
+                    }
+                    "cryptography.fernet.Fernet" => {
+                        Some(("Fernet", "LOW", "Review key management and usage"))
+                    }
+                    "hmac.new"
+                    | "hmac.digest"
+                    | "hmac.HMAC"
+                    | "cryptography.hazmat.primitives.hmac.HMAC" => Some((
+                        "HMAC",
+                        "MEDIUM",
+                        "Review digest algorithm and key management; context-dependent",
+                    )),
                     _ => None,
                 };
 
@@ -308,7 +355,7 @@ fn print_scan_summary(summary: &ScanSummary, heading: &str) {
     }
 
     if summary.medium_risk > 0 {
-        println!("[NOTICE] Deprecated algorithms require review.");
+        println!("[NOTICE] Medium-risk or context-dependent algorithms require review.");
     }
 
     println!("Risk ratings are preliminary and context-dependent.");
@@ -374,7 +421,7 @@ fn scan_python_file(file_path: &Path, parser: &mut Parser) -> FileReport {
     println!("----------------------------------------");
 
     let mut bindings = HashMap::new();
-    collect_hashlib_bindings(tree.root_node(), &source_code, &mut bindings);
+    collect_crypto_bindings(tree.root_node(), &source_code, &mut bindings);
 
     detect_crypto_algorithms(
         tree.root_node(),
