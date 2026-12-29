@@ -3,6 +3,21 @@ use std::fs;
 use std::process;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
+const TLS_HEADER_SIZE: usize = 5;
+
+#[derive(Debug, PartialEq)]
+struct TlsRecordHeader {
+    content_type: u8,
+    version_major: u8,
+    version_minor: u8,
+    length: u16,
+}
+
+#[derive(Debug, PartialEq)]
+struct TlsRecord {
+    header: TlsRecordHeader,
+    payload: Vec<u8>,
+}
 
 fn display_banner() {
     println!("========================================");
@@ -54,6 +69,54 @@ fn read_input_file(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("Cannot read file: {}", error))
 }
 
+fn parse_tls_header(data: &[u8]) -> Result<TlsRecordHeader, String> {
+    if data.len() < TLS_HEADER_SIZE {
+        return Err("Incomplete TLS record header.".to_string());
+    }
+
+    let header = TlsRecordHeader {
+        content_type: data[0],
+        version_major: data[1],
+        version_minor: data[2],
+        length: u16::from_be_bytes([data[3], data[4]]),
+    };
+
+    Ok(header)
+}
+
+fn parse_tls_record(data: &[u8]) -> Result<TlsRecord, String> {
+    let header = parse_tls_header(data)?;
+
+    let expected_length = TLS_HEADER_SIZE + usize::from(header.length);
+
+    if data.len() < expected_length {
+        return Err(format!(
+            "Incomplete record: expected {} bytes, received {} bytes.",
+            expected_length,
+            data.len()
+        ));
+    }
+
+    if data.len() > expected_length {
+        return Err("Additional bytes detected. Only one record is supported.".to_string());
+    }
+
+    let payload = data[TLS_HEADER_SIZE..expected_length].to_vec();
+
+    Ok(TlsRecord { header, payload })
+}
+
+fn content_type_name(content_type: u8) -> &'static str {
+    match content_type {
+        20 => "Change Cipher Spec",
+        21 => "Alert",
+        22 => "Handshake",
+        23 => "Application Data",
+        24 => "Heartbeat",
+        _ => "Unknown",
+    }
+}
+
 fn display_summary(data: &[u8], source: &str) {
     println!("\nINPUT VALIDATION SUMMARY");
     println!("----------------------------------------");
@@ -63,7 +126,37 @@ fn display_summary(data: &[u8], source: &str) {
     println!("Hexadecimal validation: PASSED");
     println!("Analysis mode: Offline");
     println!("----------------------------------------");
-    println!("Input ready for TLS parsing.");
+}
+
+fn display_tls_record(record: &TlsRecord) {
+    println!("\nTLS RECORD ANALYSIS");
+    println!("========================================");
+
+    println!(
+        "Content type: {}",
+        content_type_name(record.header.content_type)
+    );
+
+    println!("Content type value: {}", record.header.content_type);
+
+    println!(
+        "Record version bytes: 0x{:02X}{:02X}",
+        record.header.version_major, record.header.version_minor
+    );
+
+    println!("Header length: {} bytes", TLS_HEADER_SIZE);
+
+    println!("Declared payload length: {} bytes", record.header.length);
+
+    println!("Actual payload length: {} bytes", record.payload.len());
+
+    println!(
+        "Total record length: {} bytes",
+        TLS_HEADER_SIZE + record.payload.len()
+    );
+
+    println!("Record length validation: PASSED");
+    println!("========================================");
 }
 
 fn main() {
@@ -79,6 +172,7 @@ fn main() {
     let (input, source) = if args.len() == 2 {
         match read_input_file(&args[1]) {
             Ok(content) => (content, args[1].clone()),
+
             Err(error) => {
                 eprintln!("[ERROR] {}", error);
                 process::exit(1);
@@ -95,9 +189,24 @@ fn main() {
 
     println!("\nValidating input data...");
 
-    match validate_hex_input(&input) {
-        Ok(data) => {
-            display_summary(&data, &source);
+    let data = match validate_hex_input(&input) {
+        Ok(bytes) => bytes,
+
+        Err(error) => {
+            eprintln!("[ERROR] {}", error);
+            process::exit(1);
+        }
+    };
+
+    display_summary(&data, &source);
+
+    println!("\nParsing TLS record...");
+
+    match parse_tls_record(&data) {
+        Ok(record) => {
+            display_tls_record(&record);
+
+            println!("\nTLS record processing completed.");
         }
 
         Err(error) => {
@@ -105,8 +214,6 @@ fn main() {
             process::exit(1);
         }
     }
-
-    println!("\nTLS input initialization completed.");
 }
 
 #[cfg(test)]
@@ -140,5 +247,56 @@ mod tests {
         let result = validate_hex_input("16\n03\t03");
 
         assert_eq!(result.unwrap(), vec![0x16, 0x03, 0x03]);
+    }
+
+    #[test]
+    fn valid_tls_header() {
+        let data = [0x16, 0x03, 0x03, 0x00, 0x04];
+
+        let header = parse_tls_header(&data).unwrap();
+
+        assert_eq!(header.content_type, 22);
+        assert_eq!(header.version_major, 3);
+        assert_eq!(header.version_minor, 3);
+        assert_eq!(header.length, 4);
+    }
+
+    #[test]
+    fn incomplete_tls_header() {
+        let data = [0x16, 0x03];
+
+        assert!(parse_tls_header(&data).is_err());
+    }
+
+    #[test]
+    fn valid_record_length() {
+        let data = [0x16, 0x03, 0x03, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00];
+
+        let record = parse_tls_record(&data).unwrap();
+
+        assert_eq!(record.payload.len(), 4);
+        assert_eq!(record.header.length, 4);
+    }
+
+    #[test]
+    fn incomplete_payload() {
+        let data = [0x16, 0x03, 0x03, 0x00, 0x04, 0x01];
+
+        assert!(parse_tls_record(&data).is_err());
+    }
+
+    #[test]
+    fn unexpected_extra_bytes() {
+        let data = [0x16, 0x03, 0x03, 0x00, 0x01, 0x01, 0x02];
+
+        assert!(parse_tls_record(&data).is_err());
+    }
+
+    #[test]
+    fn content_type_detection() {
+        assert_eq!(content_type_name(22), "Handshake");
+        assert_eq!(content_type_name(21), "Alert");
+        assert_eq!(content_type_name(23), "Application Data");
+        assert_eq!(content_type_name(99), "Unknown");
     }
 }
