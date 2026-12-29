@@ -585,6 +585,11 @@ fn java_literal_algorithm(method: &str, args: Node, source: &str) -> Option<&'st
 
         ("java.security.MessageDigest.getInstance", "SHA-512") => "SHA-512",
 
+        // SHA-3 family detection
+        ("java.security.MessageDigest.getInstance", "SHA3-256") => "SHA3-256",
+
+        ("java.security.MessageDigest.getInstance", "SHA3-512") => "SHA3-512",
+
         ("javax.crypto.Cipher.getInstance", "AES") => "AES",
 
         ("javax.crypto.Cipher.getInstance", "DES") => "DES",
