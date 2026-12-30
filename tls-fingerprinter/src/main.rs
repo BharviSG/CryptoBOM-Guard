@@ -128,6 +128,103 @@ fn display_summary(data: &[u8], source: &str) {
     println!("----------------------------------------");
 }
 
+#[derive(Debug, PartialEq)]
+struct HandshakeHeader {
+    handshake_type: u8,
+    length: usize,
+}
+
+fn handshake_type_name(value: u8) -> &'static str {
+    match value {
+        1 => "Client Hello",
+        2 => "Server Hello",
+        4 => "New Session Ticket",
+        8 => "Encrypted Extensions",
+        11 => "Certificate",
+        12 => "Server Key Exchange",
+        13 => "Certificate Request",
+        14 => "Server Hello Done",
+        15 => "Certificate Verify",
+        16 => "Client Key Exchange",
+        20 => "Finished",
+        _ => "Unknown",
+    }
+}
+
+fn parse_handshake_header(payload: &[u8]) -> Result<HandshakeHeader, String> {
+    if payload.len() < 4 {
+        return Err("Incomplete handshake header.".to_string());
+    }
+
+    let handshake_type = payload[0];
+
+    let length =
+        ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | (payload[3] as usize);
+
+    Ok(HandshakeHeader {
+        handshake_type,
+        length,
+    })
+}
+
+fn validate_handshake_length(payload: &[u8]) -> Result<HandshakeHeader, String> {
+    let header = parse_handshake_header(payload)?;
+
+    let actual_length = payload.len() - 4;
+
+    if actual_length < header.length {
+        return Err(format!(
+            "Incomplete or fragmented handshake: expected {} bytes, found {}.",
+            header.length, actual_length
+        ));
+    }
+
+    if actual_length > header.length {
+        return Err("Additional handshake data detected. \
+             Only one message is supported."
+            .to_string());
+    }
+
+    Ok(header)
+}
+
+fn display_handshake_analysis(payload: &[u8]) {
+    println!("\nTLS HANDSHAKE ANALYSIS");
+    println!("========================================");
+
+    match validate_handshake_length(payload) {
+        Ok(header) => {
+            println!(
+                "Handshake type: {}",
+                handshake_type_name(header.handshake_type)
+            );
+
+            println!("Handshake type value: {}", header.handshake_type);
+
+            println!("Handshake header length: 4 bytes");
+
+            println!("Declared body length: {} bytes", header.length);
+
+            println!("Actual body length: {} bytes", payload.len() - 4);
+
+            println!("Handshake length validation: PASSED");
+
+            if header.length == 0 {
+                println!("[NOTICE] Empty handshake body.");
+
+                println!("Full handshake validation unavailable.");
+            }
+        }
+
+        Err(error) => {
+            println!("[WARNING] {}", error);
+            println!("Handshake length validation: FAILED");
+        }
+    }
+
+    println!("========================================");
+}
+
 fn display_tls_record(record: &TlsRecord) {
     println!("\nTLS RECORD ANALYSIS");
     println!("========================================");
@@ -157,6 +254,83 @@ fn display_tls_record(record: &TlsRecord) {
 
     println!("Record length validation: PASSED");
     println!("========================================");
+
+    if record.header.content_type == 22 {
+        display_handshake_analysis(&record.payload);
+    } else {
+        println!("\nHandshake analysis skipped for this record type.");
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn parse_client_hello_header() {
+        let data = [1, 0, 0, 0];
+
+        let header = parse_handshake_header(&data).unwrap();
+
+        assert_eq!(header.handshake_type, 1);
+        assert_eq!(header.length, 0);
+    }
+
+    #[test]
+    fn parse_server_hello_header() {
+        let data = [2, 0, 0, 4];
+
+        let header = parse_handshake_header(&data).unwrap();
+
+        assert_eq!(header.handshake_type, 2);
+        assert_eq!(header.length, 4);
+    }
+
+    #[test]
+    fn reject_incomplete_header() {
+        let data = [1, 0, 0];
+
+        assert!(parse_handshake_header(&data).is_err());
+    }
+
+    #[test]
+    fn reject_incomplete_handshake() {
+        let data = [1, 0, 0, 5, 10, 20];
+
+        assert!(validate_handshake_length(&data).is_err());
+    }
+
+    #[test]
+    fn accept_matching_body_length() {
+        let data = [1, 0, 0, 2, 10, 20];
+
+        assert!(validate_handshake_length(&data).is_ok());
+    }
+
+    #[test]
+    fn reject_additional_handshake_data() {
+        let data = [1, 0, 0, 1, 10, 20];
+
+        assert!(validate_handshake_length(&data).is_err());
+    }
+
+    #[test]
+    fn identify_handshake_types() {
+        assert_eq!(handshake_type_name(1), "Client Hello");
+
+        assert_eq!(handshake_type_name(2), "Server Hello");
+
+        assert_eq!(handshake_type_name(99), "Unknown");
+    }
+
+    #[test]
+    fn decode_three_byte_length() {
+        let data = [1, 0, 1, 0];
+
+        let header = parse_handshake_header(&data).unwrap();
+
+        assert_eq!(header.length, 256);
+    }
 }
 
 fn main() {
