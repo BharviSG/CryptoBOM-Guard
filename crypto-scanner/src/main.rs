@@ -860,11 +860,55 @@ fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn fail_file(report: &mut FileReport, message: String) {
-    eprintln!("[ERROR] {}", message);
+fn format_scan_error(file_path: &str, language: &str, message: &str) -> String {
+    format!(
+        "File: {} | Language: {} | Reason: {}",
+        file_path, language, message
+    )
+}
 
-    report.summary.failed_files += 1;
-    report.error = Some(message);
+fn fail_file(report: &mut FileReport, message: String) {
+    let diagnostic = format_scan_error(&report.file_path, &report.language, &message);
+
+    eprintln!("\n========================================");
+    eprintln!("          FILE SCAN ERROR");
+    eprintln!("========================================");
+    eprintln!("[ERROR] {}", diagnostic);
+    eprintln!("Status: Processing failed");
+    eprintln!("========================================");
+
+    if report.error.is_none() {
+        report.summary.failed_files += 1;
+    }
+
+    report.error = Some(diagnostic);
+    report.overall_risk = "UNKNOWN".to_string();
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn error_contains_file_name() {
+        let result = format_scan_error("sample.py", "Python", "Invalid input");
+
+        assert!(result.contains("sample.py"));
+    }
+
+    #[test]
+    fn error_contains_language() {
+        let result = format_scan_error("Example.java", "Java", "Parsing failed");
+
+        assert!(result.contains("Java"));
+    }
+
+    #[test]
+    fn error_contains_reason() {
+        let result = format_scan_error("sample.go", "Go", "Unable to read file");
+
+        assert!(result.contains("Unable to read file"));
+    }
 }
 
 fn scan_file(file_path: &Path, parser: &mut Parser) -> FileReport {
