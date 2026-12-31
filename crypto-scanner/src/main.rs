@@ -1009,7 +1009,64 @@ fn legacy_policy_passed(files: &[FileReport]) -> bool {
     })
 }
 
+fn count_algorithm_occurrences<'a>(
+    algorithms: impl IntoIterator<Item = &'a str>,
+) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+
+    for algorithm in algorithms {
+        *counts.entry(algorithm.to_string()).or_insert(0) += 1;
+    }
+
+    counts
+}
+
+fn display_unique_algorithm_summary(report: &ProjectReport) {
+    let counts = count_algorithm_occurrences(
+        report
+            .files
+            .iter()
+            .flat_map(|file| file.algorithms.iter())
+            .map(|finding| finding.algorithm.as_str()),
+    );
+
+    let total: usize = counts.values().sum();
+
+    let unique = counts.len();
+
+    let repeated = total.saturating_sub(unique);
+
+    println!("\n========================================");
+    println!("      UNIQUE ALGORITHM SUMMARY");
+    println!("========================================");
+
+    println!("Total algorithm findings: {}", total);
+    println!("Unique algorithms: {}", unique);
+    println!("Repeated occurrences: {}", repeated);
+
+    println!("----------------------------------------");
+    println!("{:<20} | Occurrences", "Algorithm");
+    println!("----------------------------------------");
+
+    for (algorithm, count) in &counts {
+        println!("{:<20} | {}", algorithm, count);
+    }
+
+    println!("----------------------------------------");
+
+    if repeated > 0 {
+        println!("[INFO] Repeated algorithm occurrences detected.");
+    } else {
+        println!("[INFO] No repeated algorithms detected.");
+    }
+
+    println!("All individual findings are preserved.");
+    println!("========================================");
+}
+
 fn generate_json_report(report: &ProjectReport) -> Result<(), String> {
+    display_unique_algorithm_summary(report);
+
     let json_data = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
 
     fs::write("crypto-report.json", json_data).map_err(|error| error.to_string())?;
@@ -1023,6 +1080,60 @@ fn generate_json_report(report: &ProjectReport) -> Result<(), String> {
     println!("========================================");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn count_unique_algorithms() {
+        let data = vec!["AES", "RSA", "SHA-256"];
+
+        let result = count_algorithm_occurrences(data);
+
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn count_repeated_algorithms() {
+        let data = vec!["AES", "AES", "RSA", "AES"];
+
+        let result = count_algorithm_occurrences(data);
+
+        assert_eq!(result["AES"], 3);
+        assert_eq!(result["RSA"], 1);
+    }
+
+    #[test]
+    fn handle_empty_inventory() {
+        let data: Vec<&str> = Vec::new();
+
+        let result = count_algorithm_occurrences(data);
+
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn preserve_total_occurrences() {
+        let data = vec!["MD5", "SHA-256", "MD5", "RSA", "SHA-256"];
+
+        let result = count_algorithm_occurrences(data);
+
+        let total: usize = result.values().sum();
+
+        assert_eq!(total, 5);
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn distinguish_algorithm_variants() {
+        let data = vec!["SHA-256", "SHA3-256", "SHA-512"];
+
+        let result = count_algorithm_occurrences(data);
+
+        assert_eq!(result.len(), 3);
+    }
 }
 
 fn main() {
