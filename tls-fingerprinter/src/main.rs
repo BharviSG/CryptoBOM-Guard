@@ -225,6 +225,53 @@ fn display_handshake_analysis(payload: &[u8]) {
     println!("========================================");
 }
 
+fn identify_record_version(major: u8, minor: u8) -> &'static str {
+    match (major, minor) {
+        (3, 0) => "SSL 3.0 record value",
+        (3, 1) => "TLS 1.0 record value",
+        (3, 2) => "TLS 1.1 record value",
+        (3, 3) => "TLS 1.2 / TLS 1.3 compatibility value",
+        _ => "Unknown record version",
+    }
+}
+
+fn record_version_status(major: u8, minor: u8) -> &'static str {
+    match (major, minor) {
+        (3, 0) => "Legacy record value",
+        (3, 1) => "Legacy or compatibility value",
+        (3, 2) => "Legacy record value",
+        (3, 3) => "Handshake inspection required",
+        _ => "Unrecognized version",
+    }
+}
+
+fn display_version_analysis(header: &TlsRecordHeader) {
+    let major = header.version_major;
+    let minor = header.version_minor;
+
+    println!("\nTLS VERSION ANALYSIS");
+    println!("========================================");
+
+    println!("Major version byte: {}", major);
+
+    println!("Minor version byte: {}", minor);
+
+    println!("Hexadecimal version: 0x{:02X}{:02X}", major, minor);
+
+    println!("Record version: {}", identify_record_version(major, minor));
+
+    println!("Version status: {}", record_version_status(major, minor));
+
+    println!("Negotiated version: NOT DETERMINED");
+
+    println!(
+        "[NOTICE] Record version alone cannot establish \
+         the negotiated TLS version."
+    );
+
+    println!("========================================");
+}
+
 fn display_tls_record(record: &TlsRecord) {
     println!("\nTLS RECORD ANALYSIS");
     println!("========================================");
@@ -255,10 +302,55 @@ fn display_tls_record(record: &TlsRecord) {
     println!("Record length validation: PASSED");
     println!("========================================");
 
+    display_version_analysis(&record.header);
+
     if record.header.content_type == 22 {
         display_handshake_analysis(&record.payload);
     } else {
         println!("\nHandshake analysis skipped for this record type.");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn identify_ssl3_record() {
+        assert_eq!(identify_record_version(3, 0), "SSL 3.0 record value");
+    }
+
+    #[test]
+    fn identify_tls10_record() {
+        assert_eq!(identify_record_version(3, 1), "TLS 1.0 record value");
+    }
+
+    #[test]
+    fn identify_tls11_record() {
+        assert_eq!(identify_record_version(3, 2), "TLS 1.1 record value");
+    }
+
+    #[test]
+    fn identify_compatibility_version() {
+        assert_eq!(
+            identify_record_version(3, 3),
+            "TLS 1.2 / TLS 1.3 compatibility value"
+        );
+    }
+
+    #[test]
+    fn identify_unknown_version() {
+        assert_eq!(identify_record_version(99, 99), "Unknown record version");
+    }
+
+    #[test]
+    fn verify_version_status() {
+        assert_eq!(record_version_status(3, 3), "Handshake inspection required");
+    }
+
+    #[test]
+    fn avoid_incorrect_tls13_detection() {
+        assert_eq!(identify_record_version(3, 4), "Unknown record version");
     }
 }
 
