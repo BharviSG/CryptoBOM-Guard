@@ -306,6 +306,7 @@ fn display_tls_record(record: &TlsRecord) {
 
     if record.header.content_type == 22 {
         display_handshake_analysis(&record.payload);
+        display_cipher_suites(&record.payload);
     } else {
         println!("\nHandshake analysis skipped for this record type.");
     }
@@ -564,5 +565,196 @@ mod tests {
         assert_eq!(content_type_name(21), "Alert");
         assert_eq!(content_type_name(23), "Application Data");
         assert_eq!(content_type_name(99), "Unknown");
+    }
+}
+
+fn cipher_suite_name(id: u16) -> &'static str {
+    match id {
+        0x1301 => "TLS_AES_128_GCM_SHA256",
+        0x1302 => "TLS_AES_256_GCM_SHA384",
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
+        0x1304 => "TLS_AES_128_CCM_SHA256",
+        0x1305 => "TLS_AES_128_CCM_8_SHA256",
+        _ => "Unknown cipher suite",
+    }
+}
+
+fn extract_cipher_suites(body: &[u8]) -> Result<Vec<u16>, String> {
+    // Legacy version and random field
+    if body.len() < 35 {
+        return Err("Incomplete ClientHello body.".to_string());
+    }
+
+    let session_id_length = body[34] as usize;
+
+    if session_id_length > 32 {
+        return Err("Invalid session ID length.".to_string());
+    }
+
+    let position = 35 + session_id_length;
+
+    if body.len() < position + 2 {
+        return Err("Missing cipher suite length.".to_string());
+    }
+
+    let suite_length = u16::from_be_bytes([body[position], body[position + 1]]) as usize;
+
+    if suite_length == 0 || suite_length % 2 != 0 {
+        return Err("Invalid cipher suite list length.".to_string());
+    }
+
+    let start = position + 2;
+    let end = start + suite_length;
+
+    if body.len() < end {
+        return Err("Incomplete cipher suite list.".to_string());
+    }
+
+    let mut suites = Vec::new();
+
+    for pair in body[start..end].chunks_exact(2) {
+        let suite = u16::from_be_bytes([pair[0], pair[1]]);
+
+        suites.push(suite);
+    }
+
+    Ok(suites)
+}
+
+fn display_cipher_suites(payload: &[u8]) {
+    let header = match validate_handshake_length(payload) {
+        Ok(header) => header,
+        Err(_) => return,
+    };
+
+    if header.handshake_type != 1 {
+        return;
+    }
+
+    println!("\nCIPHER SUITE ANALYSIS");
+    println!("========================================");
+
+    let body = &payload[4..];
+
+    match extract_cipher_suites(body) {
+        Ok(suites) => {
+            let mut recognized = 0;
+            let mut unknown = 0;
+
+            println!("Total offered cipher suites: {}", suites.len());
+
+            println!("----------------------------------------");
+
+            for suite in &suites {
+                let name = cipher_suite_name(*suite);
+
+                if name == "Unknown cipher suite" {
+                    unknown += 1;
+                } else {
+                    recognized += 1;
+                }
+
+                println!("0x{:04X} | {}", suite, name);
+            }
+
+            println!("----------------------------------------");
+
+            println!("Recognized cipher suites: {}", recognized);
+
+            println!("Unknown cipher suites: {}", unknown);
+
+            println!("Cipher suite extraction: PASSED");
+
+            println!("Negotiated cipher suite: NOT DETERMINED");
+        }
+
+        Err(error) => {
+            println!("[NOTICE] {}", error);
+
+            println!("Cipher suite extraction unavailable.");
+        }
+    }
+
+    println!("========================================");
+}
+
+#[cfg(test)]
+mod cipher_suite_tests {
+    use super::*;
+
+    fn sample_body() -> Vec<u8> {
+        let mut body = vec![0u8; 35];
+
+        body[0] = 3;
+        body[1] = 3;
+
+        body.extend_from_slice(&[0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03]);
+
+        body
+    }
+
+    #[test]
+    fn identify_aes128() {
+        assert_eq!(cipher_suite_name(0x1301), "TLS_AES_128_GCM_SHA256");
+    }
+
+    #[test]
+    fn identify_aes256() {
+        assert_eq!(cipher_suite_name(0x1302), "TLS_AES_256_GCM_SHA384");
+    }
+
+    #[test]
+    fn identify_chacha20() {
+        assert_eq!(cipher_suite_name(0x1303), "TLS_CHACHA20_POLY1305_SHA256");
+    }
+
+    #[test]
+    fn identify_unknown_suite() {
+        assert_eq!(cipher_suite_name(0xFFFF), "Unknown cipher suite");
+    }
+
+    #[test]
+    fn extract_multiple_suites() {
+        let body = sample_body();
+
+        let result = extract_cipher_suites(&body).unwrap();
+
+        assert_eq!(result.len(), 3);
+
+        assert_eq!(result, vec![0x1301, 0x1302, 0x1303]);
+    }
+
+    #[test]
+    fn reject_incomplete_body() {
+        let body = vec![0u8; 10];
+
+        assert!(extract_cipher_suites(&body).is_err());
+    }
+
+    #[test]
+    fn reject_invalid_session_length() {
+        let mut body = sample_body();
+
+        body[34] = 40;
+
+        assert!(extract_cipher_suites(&body).is_err());
+    }
+
+    #[test]
+    fn reject_odd_suite_length() {
+        let mut body = sample_body();
+
+        body[36] = 5;
+
+        assert!(extract_cipher_suites(&body).is_err());
+    }
+
+    #[test]
+    fn reject_truncated_suite_list() {
+        let mut body = sample_body();
+
+        body.pop();
+
+        assert!(extract_cipher_suites(&body).is_err());
     }
 }
